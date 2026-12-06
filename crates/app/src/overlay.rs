@@ -109,6 +109,8 @@ pub fn init(cx: &mut App) {
 /// 控制条（101）之下。
 #[cfg(target_os = "macos")]
 const OVERLAY_WINDOW_LEVEL: isize = 102;
+/// 输入中文时降到普通窗口层级，让 IME 候选框（层级通常为 3–101）能浮到遮罩上方。
+const OVERLAY_TYPING_WINDOW_LEVEL: isize = 20;
 #[cfg(target_os = "macos")]
 const RECORDING_OUTLINE_WINDOW_LEVEL: isize = 100;
 
@@ -236,6 +238,8 @@ pub struct OverlayView {
     style_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// In-progress toolbar drag.
     toolbar_drag: Option<ToolbarDrag>,
+    /// 上一帧的 typing 状态，用于检测进入/退出输入模式时动态调整窗口层级。
+    was_typing: bool,
     _subscription: Subscription,
     _color_subscription: Subscription,
     _size_subscriptions: Vec<Subscription>,
@@ -471,6 +475,7 @@ impl OverlayView {
             toolbar_bounds: Rc::new(Cell::new(None)),
             style_bounds: Rc::new(Cell::new(None)),
             toolbar_drag: None,
+            was_typing: false,
             _subscription: subscription,
             _color_subscription: color_subscription,
             _size_subscriptions: size_subscriptions,
@@ -1231,7 +1236,20 @@ impl OverlayView {
                     .update(cx, |session, cx| session.annotation_backspace(cx));
                 true
             }
-            "enter" | "escape" => false,
+            "enter" => {
+                if stroke.modifiers.shift {
+                    self.session
+                        .update(cx, |session, cx| session.annotation_insert("\n", cx));
+                    true
+                } else {
+                    false
+                }
+            }
+            "escape" => {
+                self.session
+                    .update(cx, |session, cx| session.cancel_annotation_draft(cx));
+                true
+            }
             _ => {
                 if let Some(text) = stroke.key_char.as_deref()
                     && !text.is_empty()
@@ -2128,25 +2146,41 @@ impl EntityInputHandler for OverlayView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // 计算光标在文本内的像素偏移：光标始终在末尾，逐字符累计宽度（ASCII≈0.58em，CJK≈1.02em）
+        fn cursor_offset(text: &str, font_size: f32) -> (f32, f32) {
+            let line_h = font_size * 1.25;
+            let line_idx = text.matches('\n').count() as f32;
+            let line_start = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let col_units: f32 = text[line_start..]
+                .chars()
+                .map(|c| if c.is_ascii() { 0.58 } else { 1.02 })
+                .sum();
+            (col_units * font_size, line_idx * line_h)
+        }
+
         if let Some(controller) = self.scroll_controller() {
             let (origin_y, scale, _, _) = controller.read(cx).scroll_annotation_state()?;
             let annotations = controller.read(cx).scroll_annotations()?;
             let at = annotations.draft_origin()?;
             let font_size = annotations.draft_style().map_or(16.0, |style| style.size);
+            let text = annotations.draft_text().unwrap_or("");
+            let (col_x, line_y) = cursor_offset(text, font_size);
             let origin = point(
-                element_bounds.origin.x + px(at[0]),
-                element_bounds.origin.y + px(at[1] - origin_y as f32 / scale),
+                element_bounds.origin.x + px(at[0]) + px(col_x),
+                element_bounds.origin.y + px(at[1] - origin_y as f32 / scale) + px(line_y),
             );
-            return Some(Bounds::new(origin, size(px(1.), px(font_size))));
+            return Some(Bounds::new(origin, size(px(1.), px(font_size * 1.25))));
         }
         let annotations = self.session.read(cx).annotations();
         let at = annotations.draft_origin()?;
         let font_size = annotations.draft_style().map_or(16.0, |style| style.size);
+        let text = annotations.draft_text().unwrap_or("");
+        let (col_x, line_y) = cursor_offset(text, font_size);
         let origin = point(
-            element_bounds.origin.x + px(at[0]),
-            element_bounds.origin.y + px(at[1]),
+            element_bounds.origin.x + px(at[0]) + px(col_x),
+            element_bounds.origin.y + px(at[1]) + px(line_y),
         );
-        Some(Bounds::new(origin, size(px(1.), px(font_size))))
+        Some(Bounds::new(origin, size(px(1.), px(font_size * 1.25))))
     }
 
     fn character_index_for_point(
@@ -2549,6 +2583,23 @@ impl Render for OverlayView {
             );
         }
         self.sync_style_controls(window, cx);
+
+        // 进入/退出输入法组合态时动态调整窗口层级：
+        // 输入时降到 0 让 IME 候选框（层级通常 3–101）能浮到遮罩上方，结束后恢复 102。
+        let now_typing = self.typing(cx);
+        if now_typing != self.was_typing {
+            self.was_typing = now_typing;
+            #[cfg(target_os = "macos")]
+            {
+                let level = if now_typing {
+                    OVERLAY_TYPING_WINDOW_LEVEL
+                } else {
+                    OVERLAY_WINDOW_LEVEL
+                };
+                macos_window::set_window_level(window, level);
+            }
+        }
+
         let session = self.session.read(cx);
         let Some(frame) = session.frame(self.frame_ix) else {
             return div().into_any_element();

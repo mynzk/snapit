@@ -2264,46 +2264,85 @@ fn paint_gpui_text(
 ) {
     let pos = gpui_pt(origin, at);
     let font_size = px(style.size);
+    let line_height = font_size * 1.25;
     let color = rgb(style.color);
-    let shown = if text.is_empty() {
-        if caret { " " } else { return }
-    } else {
-        text
-    };
-    let run = TextRun {
-        len: shown.len(),
-        font: font(".SystemUIFont"),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window.text_system().shape_line(
-        SharedString::from(shown.to_string()),
-        font_size,
-        &[run],
-        None,
-    );
-    // The frame is drawn under the glyphs and only while this draft is being
-    // edited; it is never part of the exported image.
-    if caret {
+
+    if text.is_empty() {
+        if !caret {
+            return;
+        }
+        let run = TextRun {
+            len: 1,
+            font: font(".SystemUIFont"),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(
+            SharedString::from(" ".to_string()),
+            font_size,
+            &[run],
+            None,
+        );
         stroke_gpui_box(
             window,
             text_edit_box(pos, line.width(), font_size),
             rgb(0x3B82F6),
             px(1.),
         );
-    }
-    let _ = line.paint(pos, font_size * 1.25, TextAlign::Left, None, window, cx);
-    if caret {
-        let caret_x = pos.x
-            + if text.is_empty() {
-                px(0.)
-            } else {
-                line.width()
-            };
+        let _ = line.paint(pos, line_height, TextAlign::Left, None, window, cx);
         window.paint_quad(fill(
-            Bounds::new(point(caret_x, pos.y), size(px(1.5), font_size * 1.2)),
+            Bounds::new(point(pos.x, pos.y), size(px(1.5), font_size * 1.2)),
+            color,
+        ));
+        return;
+    }
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut max_width = px(0.);
+    let mut shaped_lines = Vec::new();
+
+    for line_text in &lines {
+        let run = TextRun {
+            len: line_text.len(),
+            font: font(".SystemUIFont"),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(line_text.to_string()),
+            font_size,
+            &[run],
+            None,
+        );
+        max_width = max_width.max(shaped.width());
+        shaped_lines.push(shaped);
+    }
+
+    if caret {
+        let box_height = line_height * lines.len() as f32;
+        stroke_gpui_box(
+            window,
+            Bounds::new(pos, size(max_width + px(4.), box_height)),
+            rgb(0x3B82F6),
+            px(1.),
+        );
+    }
+
+    for (i, shaped) in shaped_lines.iter().enumerate() {
+        let line_pos = point(pos.x, pos.y + line_height * i as f32);
+        let _ = shaped.paint(line_pos, line_height, TextAlign::Left, None, window, cx);
+    }
+
+    if caret {
+        let last_line = shaped_lines.last().unwrap();
+        let caret_x = pos.x + last_line.width();
+        let caret_y = pos.y + line_height * (lines.len() - 1) as f32;
+        window.paint_quad(fill(
+            Bounds::new(point(caret_x, caret_y), size(px(1.5), font_size * 1.2)),
             color,
         ));
     }
@@ -2565,22 +2604,27 @@ fn stamp_fontdue(
     center: bool,
 ) {
     if !center {
-        let mut x = at[0];
-        let baseline = at[1];
-        for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            let gx = x + metrics.xmin as f32;
-            let gy = baseline - metrics.height as f32 - metrics.ymin as f32;
-            stamp_coverage(
-                pixmap,
-                gx.round() as i32,
-                gy.round() as i32,
-                metrics.width as u32,
-                metrics.height as u32,
-                &bitmap,
-                color,
-            );
-            x += metrics.advance_width;
+        let line_height = size * 1.25;
+        let mut y = at[1];
+        for line in text.split('\n') {
+            let mut x = at[0];
+            let baseline = y;
+            for ch in line.chars() {
+                let (metrics, bitmap) = font.rasterize(ch, size);
+                let gx = x + metrics.xmin as f32;
+                let gy = baseline - metrics.height as f32 - metrics.ymin as f32;
+                stamp_coverage(
+                    pixmap,
+                    gx.round() as i32,
+                    gy.round() as i32,
+                    metrics.width as u32,
+                    metrics.height as u32,
+                    &bitmap,
+                    color,
+                );
+                x += metrics.advance_width;
+            }
+            y += line_height;
         }
         return;
     }
